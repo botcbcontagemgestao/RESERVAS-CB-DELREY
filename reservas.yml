@@ -1,35 +1,302 @@
-name: Reservas do dia (Tagme -> Telegram)
+#!/usr/bin/env python3
+"""
+Reservas do dia (Tagme) -> grupo do Telegram de cada loja.
 
-on:
-  schedule:
-    - cron: "30 11 * * *"   # 08:30 (Brasília)
-  workflow_dispatch:
-    inputs:
-      modo:
-        description: "O que fazer"
-        type: choice
-        options: [enviar, listar-restaurantes]
-        default: enviar
-      data:
-        description: "Dia das reservas (AAAA-MM-DD). Vazio = hoje"
-        required: false
+Entra na Tagme com o login do SSO, busca as reservas de hoje de cada restaurante
+e envia ao Telegram, separadas por turno (almoço / jantar), com horário, nome e
+número de pessoas.
 
-jobs:
-  reservas:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
-      - run: pip install requests
-      - name: Reservas
-        run: |
-          ARGS=""
-          if [ "${{ inputs.modo }}" = "listar-restaurantes" ]; then ARGS="--listar"; fi
-          if [ -n "${{ inputs.data }}" ]; then ARGS="$ARGS --data ${{ inputs.data }}"; fi
-          python tagme_reservas.py $ARGS
-        env:
-          TAGME_EMAIL: ${{ secrets.TAGME_EMAIL }}
-          TAGME_PASSWORD: ${{ secrets.TAGME_PASSWORD }}
-          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+Variáveis de ambiente:
+  TAGME_EMAIL         login da Tagme
+  TAGME_PASSWORD      senha da Tagme
+  TELEGRAM_BOT_TOKEN  token do bot
+Opcionais:
+  TAGME_LOJAS_FILE    arquivo de destinos (padrão: tagme_lojas.json ao lado do script)
+
+Uso:
+  python tagme_reservas.py                  # hoje, envia ao Telegram
+  python tagme_reservas.py --dry-run        # só mostra as mensagens
+  python tagme_reservas.py --data 2026-11-21
+  python tagme_reservas.py --listar         # mostra os restaurantes (slugs) que o login enxerga
+"""
+import argparse
+import html
+import json
+import os
+import re
+import secrets
+import sys
+import time
+from datetime import datetime
+from html.parser import HTMLParser
+from pathlib import Path
+from urllib.parse import urlencode, urljoin, urlparse, parse_qs
+from zoneinfo import ZoneInfo
+
+import requests
+
+SSO_AUTH = "https://sso.tagme.com.br/realms/ditti-painel-realm/protocol/openid-connect/auth"
+CLIENT_ID = "tagme-reservation"
+REDIRECT_URI = "https://apps.tagme.com.br/auth"
+API = "https://api.apps.tagme.com.br"
+TZ = ZoneInfo("America/Sao_Paulo")
+HORA_JANTAR = 16  # reservas a partir das 16h contam como jantar
+ESTADOS_IGNORADOS = {"canceled", "cancelled", "no_show", "noshow", "denied", "rejected", "expired"}
+UA = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124 Safari/537.36"
+
+
+# ---------------------------------------------------------------- login
+class _FormParser(HTMLParser):
+    def __init__(self):
+        super().__init__()
+        self.forms, self._cur = [], None
+
+    def handle_starttag(self, tag, attrs):
+        a = dict(attrs)
+        if tag == "form":
+            self._cur = {"action": a.get("action", ""), "id": a.get("id", ""), "inputs": []}
+            self.forms.append(self._cur)
+        elif tag == "input" and self._cur is not None:
+            self._cur["inputs"].append(a)
+
+
+def login_tagme(email, senha):
+    """Faz o login no SSO da Tagme e devolve o token de acesso da API."""
+    s = requests.Session()
+    s.headers["User-Agent"] = UA
+    state = secrets.token_hex(16)
+    r = s.get(SSO_AUTH + "?" + urlencode({
+        "client_id": CLIENT_ID, "redirect_uri": REDIRECT_URI, "response_type": "code",
+        "scope": "openid profile email", "state": state, "prompt": "login"}), timeout=60)
+    r.raise_for_status()
+
+    p = _FormParser()
+    p.feed(r.text)
+    form = next((f for f in p.forms if f["id"] == "kc-form-login"), p.forms[0] if p.forms else None)
+    if not form:
+        raise RuntimeError("Tagme: não encontrei o formulário de login.")
+    dados = {}
+    for i in form["inputs"]:
+        nome, tipo = i.get("name"), (i.get("type") or "text").lower()
+        if not nome or tipo == "submit":
+            continue
+        if tipo == "password":
+            dados[nome] = senha
+        elif tipo in ("email", "text") and nome in ("username", "email"):
+            dados[nome] = email
+        else:
+            dados[nome] = i.get("value", "")
+    acao = urljoin(r.url, html.unescape(form["action"]))
+
+    r = s.post(acao, data=dados, allow_redirects=False, timeout=60)
+    destino = r.headers.get("Location", "")
+    q = parse_qs(urlparse(destino).query)
+    if r.status_code not in (302, 303) or "code" not in q:
+        msg = re.search(r'id="input-error[^"]*"[^>]*>\s*([^<]+)', r.text or "")
+        raise RuntimeError("Tagme: login recusado" + (f" ({msg.group(1).strip()})" if msg else
+                           " (confira e-mail/senha ou se o login pede verificação em 2 etapas)"))
+
+    r = s.post(f"{API}/auth/sso/exchange",
+               json={"authorizationCode": q["code"][0], "redirectUri": REDIRECT_URI}, timeout=60)
+    if not r.ok:
+        raise RuntimeError(f"Tagme: troca do código falhou: {r.status_code} {r.text[:200]}")
+    resp = r.json()
+    if _achar_chave(resp, "challengeToken") or '"mfaRequired": true' in json.dumps(resp):
+        raise RuntimeError("Tagme: o login pede verificação em 2 etapas; use um usuário sem essa verificação.")
+    token = _achar_chave(resp, "accessToken") or _achar_chave(resp, "token")
+    if not token:
+        chaves = list(resp.get("data", resp).keys()) if isinstance(resp, dict) else type(resp).__name__
+        raise RuntimeError(f"Tagme: resposta do login sem token (campos recebidos: {chaves}).")
+    return token, resp
+
+
+def restaurantes_do_login(resp):
+    """{slug: (venue_id, nome)} dos restaurantes que o login enxerga."""
+    achados = {}
+
+    def visitar(o):
+        if isinstance(o, dict):
+            vid = o.get("id") or o.get("venueId")
+            slug = o.get("slug") or o.get("venueSlug")
+            if isinstance(vid, str) and isinstance(slug, str) and len(vid) > 20:
+                nome = o.get("name") or o.get("label") or o.get("venueLabel") or slug
+                achados.setdefault(slug, (vid, nome if isinstance(nome, str) else slug))
+            for v in o.values():
+                visitar(v)
+        elif isinstance(o, list):
+            for v in o:
+                visitar(v)
+
+    ctx = _achar_obj(resp, "accessContext") or {}
+    visitar(ctx.get("venues", ctx))
+    return achados
+
+
+def _achar_obj(obj, chave):
+    if isinstance(obj, dict):
+        if isinstance(obj.get(chave), (dict, list)):
+            return obj[chave]
+        for v in obj.values():
+            achou = _achar_obj(v, chave)
+            if achou is not None:
+                return achou
+    elif isinstance(obj, list):
+        for v in obj:
+            achou = _achar_obj(v, chave)
+            if achou is not None:
+                return achou
+    return None
+
+
+def _achar_chave(obj, chave):
+    if isinstance(obj, dict):
+        if isinstance(obj.get(chave), str):
+            return obj[chave]
+        for v in obj.values():
+            achou = _achar_chave(v, chave)
+            if achou:
+                return achou
+    elif isinstance(obj, list):
+        for v in obj:
+            achou = _achar_chave(v, chave)
+            if achou:
+                return achou
+    return None
+
+
+# ---------------------------------------------------------------- dados
+def reservas_do_dia(token, venue_id, dia):
+    """Lista as reservas do dia. A Tagme guarda o horário 'de parede' com sufixo Z."""
+    d = dia.isoformat()
+    h = {"authorization": f"Bearer {token}", "X-Venue-Id": venue_id, "User-Agent": UA}
+    out, pagina = [], 1
+    while True:
+        r = requests.get(f"{API}/reservations/list/venue/{venue_id}", headers=h, timeout=60, params={
+            "from": f"{d}T00:00:00.000Z", "to": f"{d}T23:59:59.999Z", "page": pagina, "limit": 100,
+            "order": json.dumps({"time": "asc", "size": "asc"})})
+        r.raise_for_status()
+        j = r.json()
+        out.extend((j.get("items") or {}).get("data") or [])
+        pag = j.get("pagination") or {}
+        if pag.get("isLast", True):
+            return out
+        pagina += 1
+
+
+def resumir(reservas):
+    """[(turno, [(hora, nome, pessoas, pendente)])] sem as canceladas."""
+    turnos = {"Almoço": [], "Jantar": []}
+    for r in reservas:
+        estado = (r.get("state") or "").lower()
+        if r.get("isCanceled") or estado in ESTADOS_IGNORADOS:
+            continue
+        hora = (r.get("time") or "")[11:16]  # "2026-11-20T19:30:00.000Z" -> "19:30"
+        g = ((r.get("venueUser") or {}).get("guest") or {})
+        nome = " ".join(x for x in [g.get("name"), g.get("lastName")] if x).strip().title() or "Sem nome"
+        pessoas = r.get("partySize") or r.get("size") or 0
+        turno = "Jantar" if hora and int(hora[:2]) >= HORA_JANTAR else "Almoço"
+        turnos[turno].append((hora, nome, pessoas, estado in ("new", "waiting", "pending")))
+    for v in turnos.values():
+        v.sort()
+    return turnos
+
+
+def montar_mensagem(loja, dia, turnos):
+    total_r = sum(len(v) for v in turnos.values())
+    total_p = sum(p for v in turnos.values() for _, _, p, _ in v)
+    cab = f"📅 <b>{html.escape(loja)} – Reservas de hoje ({dia.strftime('%d/%m')})</b>\n"
+    if not total_r:
+        return [cab + "Nenhuma reserva para hoje."]
+    cab += f"Total: <b>{total_r}</b> reserva(s) · <b>{total_p}</b> pessoa(s)\n"
+    blocos = []
+    for turno, icone in (("Almoço", "☀️"), ("Jantar", "🌙")):
+        itens = turnos[turno]
+        if not itens:
+            continue
+        pessoas = sum(p for _, _, p, _ in itens)
+        linhas = [f"{hora} – {html.escape(nome)} – {p} pessoa{'s' if p != 1 else ''}"
+                  + (" <i>(não confirmada)</i>" if pend else "")
+                  for hora, nome, p, pend in itens]
+        blocos.append(f"\n{icone} <b>{turno}</b> – {len(itens)} reserva(s) · {pessoas} pessoa(s)\n"
+                      + "\n".join(linhas) + "\n")
+    msgs, atual = [], cab
+    for b in blocos:
+        if len(atual) + len(b) > 3800:
+            msgs.append(atual)
+            atual = ""
+        atual += b
+    msgs.append(atual)
+    return msgs
+
+
+# ---------------------------------------------------------------- Telegram
+def enviar(token, chat_id, topic_id, texto):
+    payload = {"chat_id": chat_id, "text": texto, "parse_mode": "HTML",
+               "disable_web_page_preview": True}
+    if topic_id:
+        payload["message_thread_id"] = int(topic_id)
+    for _ in range(5):
+        r = requests.post(f"https://api.telegram.org/bot{token}/sendMessage", json=payload, timeout=60)
+        if r.status_code == 429:
+            time.sleep(r.json().get("parameters", {}).get("retry_after", 5) + 1)
+            continue
+        if not r.ok:
+            raise RuntimeError(f"Telegram recusou: {r.status_code} {r.text[:300]}")
+        time.sleep(1)
+        return
+    raise RuntimeError("Telegram: limite de envio excedido.")
+
+
+# ---------------------------------------------------------------- main
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--data", help="dia (AAAA-MM-DD). Padrão: hoje")
+    ap.add_argument("--dry-run", action="store_true")
+    ap.add_argument("--listar", action="store_true", help="lista os restaurantes do login e sai")
+    a = ap.parse_args()
+    dia = datetime.strptime(a.data, "%Y-%m-%d").date() if a.data else datetime.now(TZ).date()
+
+    token, resp = login_tagme(os.environ["TAGME_EMAIL"], os.environ["TAGME_PASSWORD"])
+    disponiveis = restaurantes_do_login(resp)
+    if a.listar:
+        print("Restaurantes que este login enxerga (use o slug no tagme_lojas.json):")
+        for slug, (vid, nome) in sorted(disponiveis.items()):
+            print(f"  {slug}  ->  {nome}")
+        return
+
+    path = Path(os.environ.get("TAGME_LOJAS_FILE", Path(__file__).with_name("tagme_lojas.json")))
+    lojas = {k: v for k, v in json.loads(path.read_text(encoding="utf-8")).items()
+             if not k.startswith("_") and not v.get("ignorar")}
+
+    falhas = []
+    for slug, cfg in lojas.items():
+        nome = cfg.get("nome") or (disponiveis.get(slug) or (None, slug))[1]
+        try:
+            venue_id = cfg.get("venue_id") or (disponiveis.get(slug) or (None,))[0]
+            if not venue_id:
+                raise RuntimeError(f"restaurante '{slug}' não encontrado neste login. "
+                                   f"Disponíveis: {', '.join(sorted(disponiveis)) or 'nenhum'}")
+            turnos = resumir(reservas_do_dia(token, venue_id, dia))
+            msgs = montar_mensagem(nome, dia, turnos)
+            if a.dry_run:
+                print(f"\n===== {nome} -> chat {cfg.get('chat_id')} / tópico {cfg.get('topic_id')}")
+                print("\n".join(msgs))
+                continue
+            if not str(cfg.get("chat_id") or "").strip():
+                raise RuntimeError("sem chat_id no tagme_lojas.json")
+            for m in msgs:
+                enviar(os.environ["TELEGRAM_BOT_TOKEN"], cfg["chat_id"], cfg.get("topic_id"), m)
+            print(f"{nome}: reservas de {dia} enviadas.")
+        except Exception as e:  # uma loja com problema não impede as outras
+            print(f"ERRO em {nome}: {e}", file=sys.stderr)
+            falhas.append(nome)
+    if falhas:
+        raise RuntimeError(f"falha em: {', '.join(falhas)}")
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except Exception as e:
+        print(f"ERRO: {e}", file=sys.stderr)
+        sys.exit(1)
