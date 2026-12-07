@@ -1,8 +1,7 @@
 {
-  "_comentario": "Grupo (chat_id) e tópico (topic_id) do Telegram que recebem as RESERVAS. A chave é o slug do restaurante na Tagme (aparece no endereço da tela de reservas: ...?sVenue=SLUG).",
-  "slug-do-restaurante": {
-    "nome": "Nome da loja",
-    "chat_id": "-100XXXXXXXXXX",
-    "topic_id": "NN"
+  "coco-bambu-del-rey": {
+    "nome": "COCO BAMBU DEL REY",
+    "chat_id": "-1005725830008",
+    "topic_id": "2"
   }
 }
