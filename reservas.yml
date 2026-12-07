@@ -1,0 +1,35 @@
+name: Reservas do dia (Tagme -> Telegram)
+
+on:
+  schedule:
+    - cron: "30 11 * * *"   # 08:30 (Brasília)
+  workflow_dispatch:
+    inputs:
+      modo:
+        description: "O que fazer"
+        type: choice
+        options: [enviar, listar-restaurantes]
+        default: enviar
+      data:
+        description: "Dia das reservas (AAAA-MM-DD). Vazio = hoje"
+        required: false
+
+jobs:
+  reservas:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install requests
+      - name: Reservas
+        run: |
+          ARGS=""
+          if [ "${{ inputs.modo }}" = "listar-restaurantes" ]; then ARGS="--listar"; fi
+          if [ -n "${{ inputs.data }}" ]; then ARGS="$ARGS --data ${{ inputs.data }}"; fi
+          python tagme_reservas.py $ARGS
+        env:
+          TAGME_EMAIL: ${{ secrets.TAGME_EMAIL }}
+          TAGME_PASSWORD: ${{ secrets.TAGME_PASSWORD }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
